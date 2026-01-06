@@ -32,5 +32,5 @@ EXPOSE 5001
 ENV MODEL_CACHE_DIR=/app/models
 ENV PYTHONUNBUFFERED=1
 
-# Run the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "5001"]
+# Run the application with proxy headers support (for Traefik/Nginx)
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "5001", "--proxy-headers", "--forwarded-allow-ips", "*"]
