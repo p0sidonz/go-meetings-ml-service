@@ -1,19 +1,29 @@
 """
 ML Translation Service
-Self-hosted NLLB Translation for real-time meeting translation.
-TTS is now handled by browser-native Web Speech API.
+Self-hosted NLLB Translation + Supertonic TTS for real-time meeting translation.
 """
 
 import os
+import io
+import base64
 import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 import torch
+import numpy as np
+import soundfile as sf
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+from helper import (
+    load_text_to_speech, 
+    load_voice_style, 
+    AVAILABLE_LANGS as SUPERTONIC_LANGS
+)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -57,6 +67,7 @@ LANG_CODE_MAP = {
 
 # Model cache directory
 MODEL_CACHE_DIR = os.environ.get("MODEL_CACHE_DIR", "./models")
+ASSETS_DIR = os.path.join(os.path.dirname(__file__), "assets")
 
 # ============================================================================
 # Global Model Instances
@@ -64,6 +75,8 @@ MODEL_CACHE_DIR = os.environ.get("MODEL_CACHE_DIR", "./models")
 
 translation_model = None
 translation_tokenizer = None
+tts_model = None
+tts_style = None
 device = None
 
 # ============================================================================
@@ -79,15 +92,22 @@ class TranslateResponse(BaseModel):
     translatedText: str
     source: str
     target: str
+
+class SpeakRequest(BaseModel):
+    text: str
+    language: str  # ISO 639-1 code like 'en'
     
 class LanguageInfo(BaseModel):
     code: str
     name: str
     nllb_code: str
+    has_tts: bool
 
 class HealthResponse(BaseModel):
     status: str
     translation_model: str
+    tts_ready: bool
+    tts_languages: list[str]
     device: str
 
 # ============================================================================
@@ -121,6 +141,27 @@ def load_translation_model():
     
     logger.info("Translation model loaded successfully!")
 
+def load_supertonic_tts():
+    """Load Supertonic TTS model."""
+    global tts_model, tts_style
+    
+    onnx_dir = os.path.join(ASSETS_DIR, "onnx")
+    voice_style_path = os.path.join(ASSETS_DIR, "voice_styles", "M1.json")
+    
+    if not os.path.exists(onnx_dir):
+        logger.warning(f"Supertonic ONNX models not found at {onnx_dir}")
+        logger.warning("TTS will be unavailable. Download models from HuggingFace.")
+        return
+    
+    try:
+        logger.info("Loading Supertonic TTS model...")
+        tts_model = load_text_to_speech(onnx_dir, use_gpu=False)
+        tts_style = load_voice_style([voice_style_path])
+        logger.info(f"Supertonic TTS loaded! Supported languages: {SUPERTONIC_LANGS}")
+    except Exception as e:
+        logger.error(f"Failed to load Supertonic TTS: {e}")
+        tts_model = None
+
 # ============================================================================
 # FastAPI App
 # ============================================================================
@@ -137,6 +178,12 @@ async def lifespan(app: FastAPI):
         logger.error(f"Failed to load translation model: {e}")
         raise
     
+    # Load TTS (optional, don't fail if unavailable)
+    try:
+        load_supertonic_tts()
+    except Exception as e:
+        logger.warning(f"TTS initialization failed: {e}")
+    
     logger.info("ML Translation Service ready!")
     yield
     
@@ -145,7 +192,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="ML Translation Service",
-    description="Self-hosted translation for real-time meetings (TTS handled by browser)",
+    description="Self-hosted translation and TTS for real-time meetings",
     version="2.0.0",
     lifespan=lifespan
 )
@@ -169,6 +216,8 @@ async def health_check():
     return HealthResponse(
         status="healthy",
         translation_model="nllb-200-distilled-600M" if translation_model else "not loaded",
+        tts_ready=tts_model is not None,
+        tts_languages=SUPERTONIC_LANGS if tts_model else [],
         device=device or "unknown"
     )
 
@@ -180,7 +229,8 @@ async def list_languages():
         languages.append(LanguageInfo(
             code=code,
             name=get_language_name(code),
-            nllb_code=nllb_code
+            nllb_code=nllb_code,
+            has_tts=code in SUPERTONIC_LANGS
         ))
     return {"languages": languages}
 
@@ -246,6 +296,83 @@ async def translate(request: TranslateRequest):
     except Exception as e:
         logger.error(f"Translation error: {e}")
         raise HTTPException(status_code=500, detail=f"Translation failed: {str(e)}")
+
+@app.post("/speak")
+async def speak(request: SpeakRequest):
+    """Convert text to speech using Supertonic TTS. Returns WAV audio."""
+    if tts_model is None:
+        raise HTTPException(status_code=503, detail="TTS not available. Supertonic models not loaded.")
+    
+    lang = request.language.split("-")[0].lower()
+    
+    if lang not in SUPERTONIC_LANGS:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"TTS not available for '{lang}'. Supported: {SUPERTONIC_LANGS}"
+        )
+    
+    try:
+        # Generate audio
+        wav, duration = tts_model(
+            request.text,
+            lang,
+            tts_style,
+            total_step=5,  # Fast inference
+            speed=1.05
+        )
+        
+        # Trim to actual duration
+        wav_trimmed = wav[0, :int(tts_model.sample_rate * duration[0].item())]
+        
+        # Convert to WAV bytes
+        wav_buffer = io.BytesIO()
+        sf.write(wav_buffer, wav_trimmed, tts_model.sample_rate, format='WAV')
+        wav_data = wav_buffer.getvalue()
+        
+        return Response(
+            content=wav_data,
+            media_type="audio/wav",
+            headers={
+                "Content-Disposition": "inline; filename=speech.wav"
+            }
+        )
+        
+    except Exception as e:
+        logger.error(f"TTS error: {e}")
+        raise HTTPException(status_code=500, detail=f"TTS failed: {str(e)}")
+
+@app.post("/translate-and-speak")
+async def translate_and_speak(request: TranslateRequest):
+    """
+    Combined endpoint: Translate text and return both translated text and audio.
+    Returns JSON with translatedText and audio as base64.
+    """
+    # First translate
+    translate_response = await translate(request)
+    
+    result = {
+        "translatedText": translate_response.translatedText,
+        "source": translate_response.source,
+        "target": translate_response.target,
+        "audio": None
+    }
+    
+    # Then TTS if available for target language
+    target_lang = translate_response.target
+    if tts_model is not None and target_lang in SUPERTONIC_LANGS:
+        try:
+            speak_request = SpeakRequest(
+                text=translate_response.translatedText,
+                language=target_lang
+            )
+            audio_response = await speak(speak_request)
+            result["audio"] = base64.b64encode(audio_response.body).decode("utf-8")
+        except Exception as e:
+            logger.warning(f"TTS generation failed: {e}")
+    else:
+        logger.info(f"TTS not available for {target_lang}, client will use browser TTS")
+    
+    return result
 
 # ============================================================================
 # Utility Functions
