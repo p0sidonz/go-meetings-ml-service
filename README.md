@@ -34,24 +34,24 @@ uvicorn main:app --host 0.0.0.0 --port 5001
 
 ```bash
 # Health check
-curl http://localhost:5001/health
+curl https://ml-service.iankit.me/health
 
 # List languages
-curl http://localhost:5001/languages
+curl https://ml-service.iankit.me/languages
 
 # Translate
-curl -X POST http://localhost:5001/translate \
+curl -X POST https://ml-service.iankit.me/translate \
   -H "Content-Type: application/json" \
   -d '{"text": "Hello, how are you?", "source": "en", "target": "hi"}'
 
 # TTS (returns WAV audio)
-curl -X POST http://localhost:5001/speak \
+curl -X POST https://ml-service.iankit.me/speak \
   -H "Content-Type: application/json" \
   -d '{"text": "Hello world", "language": "en"}' \
   --output speech.wav
 
 # Combined translate + TTS
-curl -X POST http://localhost:5001/translate-and-speak \
+curl -X POST https://ml-service.iankit.me/translate-and-speak \
   -H "Content-Type: application/json" \
   -d '{"text": "Hello, how are you?", "source": "en", "target": "hi"}'
 ```
