@@ -1,17 +1,15 @@
 """
 ML Translation Service
-Self-hosted NLLB Translation + Piper TTS for real-time meeting translation.
+Self-hosted NLLB Translation for real-time meeting translation.
+TTS is now handled by browser-native Web Speech API.
 """
 
 import os
-import io
 import logging
-from typing import Optional
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
 from pydantic import BaseModel
 
 import torch
@@ -57,16 +55,6 @@ LANG_CODE_MAP = {
     "ur": "urd_Arab",
 }
 
-# Piper voice models for each language
-# These need to be downloaded separately
-PIPER_VOICES = {
-    "en": "en_US-lessac-medium",
-    "hi": "hi_IN-swara-medium", 
-    "fr": "fr_FR-upmc-medium",
-    "es": "es_ES-davefx-medium",
-    "de": "de_DE-thorsten-medium",
-}
-
 # Model cache directory
 MODEL_CACHE_DIR = os.environ.get("MODEL_CACHE_DIR", "./models")
 
@@ -76,7 +64,6 @@ MODEL_CACHE_DIR = os.environ.get("MODEL_CACHE_DIR", "./models")
 
 translation_model = None
 translation_tokenizer = None
-piper_voice = None
 device = None
 
 # ============================================================================
@@ -92,21 +79,15 @@ class TranslateResponse(BaseModel):
     translatedText: str
     source: str
     target: str
-
-class SpeakRequest(BaseModel):
-    text: str
-    language: str  # ISO 639-1 code like 'hi'
     
 class LanguageInfo(BaseModel):
     code: str
     name: str
     nllb_code: str
-    has_tts: bool
 
 class HealthResponse(BaseModel):
     status: str
     translation_model: str
-    tts_ready: bool
     device: str
 
 # ============================================================================
@@ -140,28 +121,6 @@ def load_translation_model():
     
     logger.info("Translation model loaded successfully!")
 
-def load_piper_tts():
-    """Load Piper TTS voice model."""
-    global piper_voice
-    
-    try:
-        from piper import PiperVoice
-        
-        # Default to English voice
-        voice_path = os.path.join(MODEL_CACHE_DIR, "piper", "en_US-lessac-medium.onnx")
-        config_path = os.path.join(MODEL_CACHE_DIR, "piper", "en_US-lessac-medium.onnx.json")
-        
-        if os.path.exists(voice_path):
-            piper_voice = PiperVoice.load(voice_path, config_path)
-            logger.info("Piper TTS loaded successfully!")
-        else:
-            logger.warning(f"Piper voice not found at {voice_path}. TTS will be unavailable.")
-            logger.warning("Download voices from: https://github.com/rhasspy/piper/releases")
-    except ImportError:
-        logger.warning("Piper TTS not installed. TTS will be unavailable.")
-    except Exception as e:
-        logger.error(f"Failed to load Piper TTS: {e}")
-
 # ============================================================================
 # FastAPI App
 # ============================================================================
@@ -178,12 +137,6 @@ async def lifespan(app: FastAPI):
         logger.error(f"Failed to load translation model: {e}")
         raise
     
-    # Load TTS (optional, don't fail if unavailable)
-    try:
-        load_piper_tts()
-    except Exception as e:
-        logger.warning(f"TTS initialization failed: {e}")
-    
     logger.info("ML Translation Service ready!")
     yield
     
@@ -192,8 +145,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="ML Translation Service",
-    description="Self-hosted translation and TTS for real-time meetings",
-    version="1.0.0",
+    description="Self-hosted translation for real-time meetings (TTS handled by browser)",
+    version="2.0.0",
     lifespan=lifespan
 )
 
@@ -216,7 +169,6 @@ async def health_check():
     return HealthResponse(
         status="healthy",
         translation_model="nllb-200-distilled-600M" if translation_model else "not loaded",
-        tts_ready=piper_voice is not None,
         device=device or "unknown"
     )
 
@@ -228,8 +180,7 @@ async def list_languages():
         languages.append(LanguageInfo(
             code=code,
             name=get_language_name(code),
-            nllb_code=nllb_code,
-            has_tts=code in PIPER_VOICES
+            nllb_code=nllb_code
         ))
     return {"languages": languages}
 
@@ -295,67 +246,6 @@ async def translate(request: TranslateRequest):
     except Exception as e:
         logger.error(f"Translation error: {e}")
         raise HTTPException(status_code=500, detail=f"Translation failed: {str(e)}")
-
-@app.post("/speak")
-async def speak(request: SpeakRequest):
-    """Convert text to speech using Piper TTS. Returns WAV audio."""
-    if piper_voice is None:
-        raise HTTPException(status_code=503, detail="TTS not available. Please download Piper voice models.")
-    
-    lang = request.language.split("-")[0].lower()
-    
-    try:
-        # Generate audio
-        audio_buffer = io.BytesIO()
-        
-        # Piper generates audio as numpy array
-        with io.BytesIO() as wav_io:
-            piper_voice.synthesize(request.text, wav_io)
-            wav_data = wav_io.getvalue()
-        
-        return Response(
-            content=wav_data,
-            media_type="audio/wav",
-            headers={
-                "Content-Disposition": "inline; filename=speech.wav"
-            }
-        )
-        
-    except Exception as e:
-        logger.error(f"TTS error: {e}")
-        raise HTTPException(status_code=500, detail=f"TTS failed: {str(e)}")
-
-@app.post("/translate-and-speak")
-async def translate_and_speak(request: TranslateRequest):
-    """
-    Combined endpoint: Translate text and return both translated text and audio.
-    Returns JSON with translatedText and audio as base64.
-    """
-    import base64
-    
-    # First translate
-    translate_response = await translate(request)
-    
-    result = {
-        "translatedText": translate_response.translatedText,
-        "source": translate_response.source,
-        "target": translate_response.target,
-        "audio": None
-    }
-    
-    # Then TTS if available
-    if piper_voice is not None:
-        try:
-            speak_request = SpeakRequest(
-                text=translate_response.translatedText,
-                language=request.target
-            )
-            audio_response = await speak(speak_request)
-            result["audio"] = base64.b64encode(audio_response.body).decode("utf-8")
-        except Exception as e:
-            logger.warning(f"TTS generation failed: {e}")
-    
-    return result
 
 # ============================================================================
 # Utility Functions
